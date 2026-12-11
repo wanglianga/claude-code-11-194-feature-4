@@ -295,7 +295,17 @@ export default function App() {
   return (
     <div className="app">
       <header className="app-header">
-        <h1>织造工坊试织校样台</h1>
+        <div className="app-title-row">
+          <h1>织造工坊试织校样台</h1>
+          <a
+            id="export-entry"
+            className="export-entry"
+            href={`export/?batch=${batch}&face=${face}&sample=${sample}`}
+            title="按当前批次与布面生成送样 PNG（3600×2400，12000 像素/米）"
+          >
+            送样 PNG 出图 →
+          </a>
+        </div>
         <p className="subtitle">
           A、B 为同款号的两次试织，每批 12 张 640×480 格织样；坐标以织样记录左上角 (0,0) 为准，反面已按右翻规则左右还原。
         </p>

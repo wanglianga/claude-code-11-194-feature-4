@@ -68,11 +68,37 @@ select {
   flex-wrap: wrap;
 }
 
+.app-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
 .app-header h1 {
   margin: 0;
   font-size: 1.18rem;
   letter-spacing: 0.04em;
   white-space: nowrap;
+}
+
+.export-entry {
+  margin-left: auto;
+  padding: 0.28rem 0.7rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  background: #fff;
+  font-size: 0.86rem;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.export-entry:hover {
+  background: var(--accent);
+  color: #fff;
 }
 
 .subtitle {

@@ -1,0 +1,212 @@
+/* 送样台样式：800×680 验收视口下保持控件、下载入口、预览与指标一屏可读。 */
+
+:root {
+  --bg: #f5f0e7;
+  --panel: #fffdf8;
+  --ink: #282a32;
+  --ink-soft: #5c5a68;
+  --line: #d8d2c4;
+  --accent: #2f5d50;
+  --accent-press: #244a40;
+  --danger: #b3402f;
+  --radius: 8px;
+  font-size: 15px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family:
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    'PingFang SC',
+    'Hiragino Sans GB',
+    'Microsoft YaHei',
+    sans-serif;
+}
+
+.export-desk {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 16px 18px 28px;
+}
+
+.export-header h1 {
+  font-size: 1.4rem;
+  margin: 0 0 4px;
+}
+
+.export-subtitle {
+  margin: 0 0 12px;
+  color: var(--ink-soft);
+  font-size: 0.86rem;
+  line-height: 1.5;
+}
+
+.export-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 14px;
+  margin-bottom: 12px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.field-label {
+  font-size: 0.78rem;
+  color: var(--ink-soft);
+}
+
+select,
+button,
+.btn {
+  font: inherit;
+}
+
+select {
+  padding: 0.3rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #fff;
+  min-width: 7.5rem;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.42rem 0.9rem;
+  border-radius: var(--radius);
+  border: 1px solid transparent;
+  text-decoration: none;
+  cursor: pointer;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: #fff;
+}
+
+.btn-primary:hover {
+  background: var(--accent-press);
+}
+
+.btn-secondary {
+  background: #fff;
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.btn-secondary:hover {
+  border-color: var(--ink-soft);
+}
+
+.btn-download {
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 1px 3px rgba(40, 42, 50, 0.18);
+}
+
+.btn-download:hover {
+  background: var(--accent-press);
+}
+
+.export-download {
+  min-height: 2.2rem;
+  display: flex;
+  align-items: center;
+  margin-bottom: 4px;
+}
+
+.download-placeholder {
+  color: var(--ink-soft);
+  font-size: 0.9rem;
+}
+
+#status {
+  display: block;
+  min-height: 1.4em;
+  margin: 2px 0 12px;
+  font-size: 0.9rem;
+  color: var(--ink);
+}
+
+.sheet-preview {
+  position: relative;
+  width: 300px;
+  max-width: 100%;
+  margin: 0 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+  background: #dcd4c8;
+}
+
+.sheet-preview canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  image-rendering: pixelated;
+}
+
+.preview-marks {
+  position: absolute;
+  inset: 0 0 auto 0;
+  display: flex;
+  justify-content: space-between;
+  padding: 3px 5px;
+  pointer-events: none;
+}
+
+.preview-mark {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #fff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+}
+
+.export-metrics {
+  margin-top: 4px;
+}
+
+.export-metrics dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 22px;
+  margin: 0;
+}
+
+.export-metrics dt {
+  font-size: 0.74rem;
+  color: var(--ink-soft);
+}
+
+.export-metrics dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.export-footer {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-soft);
+  font-size: 0.78rem;
+  line-height: 1.5;
+}

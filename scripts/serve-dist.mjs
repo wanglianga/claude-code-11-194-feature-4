@@ -9,7 +9,7 @@
 import { createServer } from 'node:http';
 import { stat } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
-import { extname, join, normalize, resolve } from 'node:path';
+import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
 
@@ -33,37 +33,80 @@ const MIME = {
 
 function safeJoin(root, urlPath) {
   const decoded = decodeURIComponent(urlPath.split('?')[0]);
-  const target = normalize(join(root, decoded));
-  if (!target.startsWith(root)) return null;
+  // 统一为绝对根，避免 "./dist" 这类相对根导致路径前缀比较失真。
+  const absoluteRoot = resolve(root);
+  const target = normalize(join(absoluteRoot, decoded));
+  if (target !== absoluteRoot && !target.startsWith(absoluteRoot + sep)) return null;
   return target;
+}
+
+/**
+ * URL 路径 -> 磁盘文件，保持相对基址构建（base: './'）在子目录 / 嵌套页可用：
+ *  - /            -> <root>/index.html
+ *  - /export/     -> <root>/export/index.html（目录自动补 index.html）
+ *  - /export      -> 302 到 /export/（保留查询参数）
+ *  - 未知且无扩展名 -> SPA 回退 <root>/index.html
+ */
+function resolveRequest(root, url) {
+  const raw = url.split('?')[0];
+  const requestedPath = decodeURIComponent(raw);
+  const filePath = safeJoin(root, url);
+  if (!filePath) return { status: 403 };
+  return { filePath, requestedPath };
 }
 
 export function startStaticServer({
   port = 8765,
   host = '127.0.0.1',
-  root = DEFAULT_DIST,
+  root: rootOption = DEFAULT_DIST,
   quiet = false,
 } = {}) {
+  const root = resolve(rootOption);
   const server = createServer(async (req, res) => {
     try {
       const url = req.url ?? '/';
-      let filePath = safeJoin(root, url);
-      if (!filePath) {
+      const resolved = resolveRequest(root, url);
+      if (resolved.status === 403) {
         res.writeHead(403);
         res.end('Forbidden');
         return;
       }
 
-      const info = await stat(filePath).catch(() => null);
-      if (info && info.isDirectory()) {
+      const { requestedPath } = resolved;
+      let filePath = resolved.filePath;
+      let info = await stat(filePath).catch(() => null);
+
+      if (info?.isDirectory()) {
+        // 目录：跳到其中的 index.html（并用斜杠结尾形式托管）。
+        if (!requestedPath.endsWith('/')) {
+          const query = url.includes('?') ? url.slice(url.indexOf('?')) : '';
+          res.writeHead(302, { Location: `${requestedPath}/${query}` });
+          res.end();
+          return;
+        }
         filePath = join(filePath, 'index.html');
-      } else if (!info) {
-        // 静态单页回退（本应用无前端路由，回退仅为健壮性）。
-        filePath = join(root, 'index.html');
+        info = await stat(filePath).catch(() => null);
+      } else if (!info && !requestedPath.split('/').pop()?.includes('.')) {
+        // 无扩展名的“目录式”路径（如 /export）：若存在同名目录，回退到其 index.html。
+        const candidate = join(filePath, 'index.html');
+        const candidateInfo = await stat(candidate).catch(() => null);
+        if (candidateInfo?.isFile()) {
+          filePath = candidate;
+          info = candidateInfo;
+        }
       }
 
-      const finalInfo = await stat(filePath).catch(() => null);
-      if (!finalInfo || !finalInfo.isFile()) {
+      if (!info) {
+        // 静态单页回退（本应用无前端路由，回退仅为健壮性）：
+        // 仅对“无扩展名”的导航路径回退到根 index.html，缺失的静态资源仍返回 404。
+        const looksLikeAsset = Boolean(requestedPath.split('/').pop()?.includes('.'));
+        if (!looksLikeAsset) {
+          filePath = join(root, 'index.html');
+          info = await stat(filePath).catch(() => null);
+        }
+      }
+
+      if (!info || !info.isFile()) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Not Found');
         return;

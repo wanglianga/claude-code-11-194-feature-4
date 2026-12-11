@@ -18,7 +18,9 @@ COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 
 # 拷贝源码与织样数据，执行类型检查 + 生产构建（产物在 /app/dist）。
+# 多页面入口：index.html（校样台）与 export/index.html（送样标签底图）。
 COPY tsconfig.json vite.config.ts index.html ./
+COPY export ./export
 COPY src ./src
 COPY public ./public
 RUN npm run build

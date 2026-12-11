@@ -19,6 +19,7 @@ import { chromium } from 'playwright';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inflateSync } from 'node:zlib';
 import { startStaticServer } from './serve-dist.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -225,10 +226,19 @@ async function clickCellAtPhysical(page, batch, sample, warp, weft, face) {
     return { left: r.left, top: r.top, width: r.width, height: r.height };
   });
   const screenX = face === 'back' ? W - 1 - warp : warp;
-  const x = rect.left + ((screenX + 0.5) / W) * rect.width;
-  const y = rect.top + ((weft + 0.5) / H) * rect.height;
+  const column = face === 'back' ? W - 1 - warp : warp;
+  // 目标格中心 -> 页面坐标，然后取整（CDP 鼠标坐标按整数派发）。
+  // 取整后按应用同一套 floor 换算复核落点，必要时 ±1 微调，确保稳定命中该格。
+  const mapY = (py) => Math.floor(((py - rect.top) * H) / rect.height);
+  const mapX = (px) => Math.floor(((px - rect.left) * W) / rect.width);
+  let x = Math.round(rect.left + ((screenX + 0.5) / W) * rect.width);
+  let y = Math.round(rect.top + ((weft + 0.5) / H) * rect.height);
+  while (mapY(y) < weft) y += 1;
+  while (mapY(y) > weft) y -= 1;
+  while (mapX(x) < column) x += 1;
+  while (mapX(x) > column) x -= 1;
   await page.mouse.click(x, y);
-  return { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100, rect };
+  return { x, y, rect, mapped: { x: mapX(x), y: mapY(y) } };
 }
 
 async function readCursor(page) {
@@ -245,6 +255,187 @@ async function readCursor(page) {
 
 function keyOf(batch, sample, face) {
   return `${batch}:${sample}:${face === 'back' ? '反' : '正'}`;
+}
+
+// ---------- 送样 PNG：独立解码与像素复算 ----------
+
+const SHEET_W = 3600;
+const SHEET_H = 2400;
+const SHEET_PIXELS = SHEET_W * SHEET_H;
+const PIXELS_PER_METER = 12000;
+const SHEET_MARK = 44;
+/** 生成成品时“未编码像素 + 扫描行工作区”上限 3 MiB。 */
+const WORKSPACE_LIMIT_BYTES = 3 * 1024 * 1024;
+/** 按下“制作”到成品可下载的等待上限 8 秒（限速 + 4× CPU 降速下）。 */
+const EXPORT_WAIT_LIMIT_MS = 8000;
+
+const SHEET_SHADES = [
+  [75, 99, 116], [184, 135, 85], [211, 159, 133], [214, 199, 158],
+  [108, 83, 123], [106, 139, 118], [112, 86, 62], [43, 66, 75],
+];
+const MARK_DARK = [21, 44, 65];
+const MARK_RED = [204, 50, 65];
+
+/** 独立复算送样图颜色（与附件 export/app.js 的 ink() 同规则，不引用应用源码）。 */
+function sheetInk(x, y, batch, face) {
+  if (y < SHEET_MARK && x < SHEET_MARK) return batch === 'A' ? MARK_DARK : MARK_RED;
+  if (y < SHEET_MARK && x >= SHEET_W - SHEET_MARK) return face === '正' ? MARK_DARK : MARK_RED;
+  const px = Math.floor((face === '正' ? x : SHEET_W - 1 - x) / 6);
+  const py = Math.floor(y / 6);
+  const warp = (px * 17 + (px >> 4) + (batch === 'B' ? px % 17 : 0)) % 8;
+  const weft = (py * 3 + (py >> 3) + (batch === 'B' ? py % 19 : 0)) % 8;
+  const pickFront = ((px + py + ((px >> 3) ^ (py >> 5))) % 7 < 3) === (face === '正');
+  return SHEET_SHADES[pickFront ? warp : weft];
+}
+
+/**
+ * 解码 PNG（支持 8-bit colorType 0/2/4/6 的 0..4 号过滤器）。
+ * 返回尺寸、位深、colorType、pHYs、以及逐像素 RGB（与 colorType 无关的规范化输出）。
+ */
+function decodePNG(buf) {
+  const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+  for (let i = 0; i < 8; i += 1) if (buf[i] !== signature[i]) throw new Error('PNG 签名不符');
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let phys = null;
+  const idat = [];
+  const chunkTypes = [];
+  while (offset < buf.length) {
+    const length = buf.readUInt32BE(offset);
+    const type = buf.toString('ascii', offset + 4, offset + 8);
+    const data = buf.subarray(offset + 8, offset + 8 + length);
+    chunkTypes.push(type);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+    } else if (type === 'pHYs') {
+      phys = { x: data.readUInt32BE(0), y: data.readUInt32BE(4), unit: data[8] };
+    } else if (type === 'IDAT') {
+      idat.push(data);
+    }
+    offset += 12 + length;
+    if (type === 'IEND') break;
+  }
+  if (bitDepth !== 8) throw new Error(`仅支持 8-bit PNG（实际 ${bitDepth}）`);
+  const channels = { 0: 1, 2: 3, 4: 2, 6: 4 }[colorType];
+  if (!channels) throw new Error(`不支持的 colorType ${colorType}`);
+  const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * channels;
+  const rgb = Buffer.alloc(width * height * 3);
+  let prev = Buffer.alloc(stride);
+  let p = 0;
+  for (let y = 0; y < height; y += 1) {
+    const filter = raw[p];
+    const row = raw.subarray(p + 1, p + 1 + stride);
+    p += 1 + stride;
+    const cur = Buffer.alloc(stride);
+    for (let x = 0; x < stride; x += 1) {
+      const a = x >= channels ? cur[x - channels] : 0;
+      const b = prev[x];
+      const c = x >= channels ? prev[x - channels] : 0;
+      let value = row[x];
+      if (filter === 1) value += a;
+      else if (filter === 2) value += b;
+      else if (filter === 3) value += (a + b) >> 1;
+      else if (filter === 4) {
+        const pp = a + b - c;
+        const pa = Math.abs(pp - a);
+        const pb = Math.abs(pp - b);
+        const pc = Math.abs(pp - c);
+        value += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      cur[x] = value & 255;
+    }
+    for (let x = 0; x < width; x += 1) {
+      const src = x * channels;
+      const dst = (y * width + x) * 3;
+      if (channels === 1 || channels === 2) {
+        rgb[dst] = cur[src];
+        rgb[dst + 1] = cur[src];
+        rgb[dst + 2] = cur[src];
+      } else {
+        rgb[dst] = cur[src];
+        rgb[dst + 1] = cur[src + 1];
+        rgb[dst + 2] = cur[src + 2];
+      }
+    }
+    prev = cur;
+  }
+  return { width, height, bitDepth, colorType, phys, rgb, chunkTypes, idatChunks: idat.length };
+}
+
+/** 全图逐像素复算并统计不一致；同时核对左右两端识别标记与主纹样。 */
+function compareSheet(decoded, batch, face) {
+  const { width, height, rgb } = decoded;
+  let mismatches = 0;
+  let firstMismatch = null;
+  if (width === SHEET_W && height === SHEET_H) {
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const o = (y * width + x) * 3;
+        const e = sheetInk(x, y, batch, face);
+        if (rgb[o] !== e[0] || rgb[o + 1] !== e[1] || rgb[o + 2] !== e[2]) {
+          mismatches += 1;
+          if (!firstMismatch) firstMismatch = { x, y, got: [rgb[o], rgb[o + 1], rgb[o + 2]], expected: e };
+        }
+      }
+    }
+  }
+  const px = (x, y) => {
+    const o = (y * width + x) * 3;
+    return [rgb[o], rgb[o + 1], rgb[o + 2]];
+  };
+  const leftMark = px(8, 8);
+  const rightMark = px(width - 8, 8);
+  const leftOpaque = px(SHEET_MARK - 1, 10); // 标记最后一列
+  const rightOpaque = px(width - SHEET_MARK, 10); // 右标记第一条
+  const expectLeft = batch === 'A' ? MARK_DARK : MARK_RED;
+  const expectRight = face === '正' ? MARK_DARK : MARK_RED;
+  const markOk =
+    leftMark[0] === expectLeft[0] && leftMark[1] === expectLeft[1] && leftMark[2] === expectLeft[2] &&
+    rightMark[0] === expectRight[0] && rightMark[1] === expectRight[1] && rightMark[2] === expectRight[2] &&
+    // 识别标记必须落在左右两端（标记内的列仍是标记色，主纹样区不是标记色）。
+    leftOpaque.join() === expectLeft.join() && rightOpaque.join() === expectRight.join();
+  return {
+    mismatches,
+    firstMismatch,
+    dimensions: { width, height },
+    marks: { left: leftMark, right: rightMark, expectedLeft: expectLeft, expectedRight: expectRight, ok: markOk },
+    bitDepth: decoded.bitDepth,
+    colorType: decoded.colorType,
+    phys: decoded.phys,
+    chunkTypes: decoded.chunkTypes,
+    idatChunks: decoded.idatChunks,
+  };
+}
+
+/** 读取下载入口（ObjectURL）的 PNG 字节。 */
+async function readDownloadBytes(page) {
+  const encoded = await page.evaluate(async () => {
+    const link = document.getElementById('download');
+    if (!link || !link.getAttribute('href')) return null;
+    const response = await fetch(link.getAttribute('href'));
+    const buffer = await response.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    const CHUNK = 0x8000;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + CHUNK, bytes.length)));
+    }
+    return { b64: btoa(binary), name: link.getAttribute('download'), href: link.getAttribute('href') };
+  });
+  if (!encoded) return null;
+  return { buffer: Buffer.from(encoded.b64, 'base64'), name: encoded.name, href: encoded.href };
+}
+
+/** 送样台当前快照（window.__SHEET_EXPORT__）。 */
+async function sheetSnapshot(page) {
+  return page.evaluate(() => window.__SHEET_EXPORT__?.snapshot() ?? null);
 }
 
 // ---------- 检查收集 ----------
@@ -483,9 +674,13 @@ async function runRound2(serverUrl, exe) {
   });
   const raceSwitchStarted = now();
   await racePage.selectOption('#batch', 'B');
+  // 关键不变量：点击发生时 B 帧尚未完成（画面键仍为 A 或尚未就绪）——
+  // 这正是“加载在途”的判据，而非“点击耗时 < 250ms”这种受机器负载影响的时间阈值。
+  const raceKeyAtSwitch = await racePage.$eval('#weave', (el) => el.dataset.paint || '');
   // 不等待 B 帧：立刻在画布中心坐标发真实点击（B-1 冷请求受 100ms RTT + 4MiB/s 限速，尚在途）。
   await racePage.mouse.click(raceRect.left + raceRect.width / 2, raceRect.top + raceRect.height / 2);
   const raceClickAtMs = Math.round(now() - raceSwitchStarted);
+  const raceClickWasInFlight = raceKeyAtSwitch !== 'B:1:正';
   const raceCursorImmediately = await readCursor(racePage);
   const raceBReady = await waitForPaintKey(racePage, keyOf('B', 1, 'front'), 5000);
   const raceSwitchMs = Math.round(now() - raceSwitchStarted);
@@ -495,11 +690,11 @@ async function runRound2(serverUrl, exe) {
   const raceBlocked = await racePage.evaluate(() => window.__WEAVE_PROOF__.blockedClicks);
   check(
     'R2-cold 切 B 加载在途点击被拦截，旧 A 图不收点',
-    raceClickAtMs < 250 &&
+    raceClickWasInFlight &&
       raceCursorImmediately.text.includes('请点补织格') &&
       raceCursorAfter.text.includes('请点补织格') &&
       raceMarksCount === 0,
-    { raceClickAtMs, raceSwitchMs, raceCursorImmediately, raceCursorAfter, raceMarksCount, raceBlocked, raceBReady },
+    { inFlight: raceClickWasInFlight, raceClickAtMs, raceSwitchMs, raceCursorImmediately, raceCursorAfter, raceMarksCount, raceBlocked, raceBReady },
   );
   check('R2-cold B 批切换 ≤2000ms 且画面正确', raceSwitchMs <= SWITCH_LIMIT_MS && raceBReady.ok, { raceSwitchMs, raceBReady });
   const bRacePixel = await fullPixelCompare(racePage, 'B', 1, 'front');
@@ -546,9 +741,220 @@ async function runRound2(serverUrl, exe) {
   };
 }
 
+// ---------- 送样 PNG 两轮 ----------
+
+/**
+ * 送样图验收第 1 轮：冷开发送样台，直接制作一张（A 批 · 正面），
+ * 解码下载文件核对尺寸、位深、pHYs、逐像素、左右标记与朝向。
+ */
+async function runExportRound1(serverUrl, exe) {
+  console.log('\n=== 送样轮 1：冷开 · 直接制作 A 批正面 ===');
+  const browser = await chromium.launch({
+    executablePath: exe,
+    headless: true,
+    timeout: 30000,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  const context = await browser.newContext({ viewport: { width: 800, height: 680 }, deviceScaleFactor: 1, acceptDownloads: true });
+  const page = await context.newPage();
+  page.on('pageerror', (error) => pageErrors.push(`export pageerror: ${error.message}`));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') pageErrors.push(`export console.error: ${msg.text()}`);
+  });
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Network.enable');
+  await cdp.send('Network.clearBrowserCache').catch(() => {});
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU_RATE });
+  await cdp.send('Network.emulateNetworkConditions', {
+    offline: false,
+    latency: LATENCY_MS,
+    downloadThroughput: DOWNLOAD_BPS,
+    uploadThroughput: 1024 * 1024,
+  });
+
+  await page.goto(new URL('export/?batch=A&face=front', serverUrl).href, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  const defaults = await page.evaluate(() => ({
+    batch: document.getElementById('batch').value,
+    face: document.getElementById('face').value,
+  }));
+  check('送样R1 入口带入批次/布面', defaults.batch === 'A' && defaults.face === 'front', defaults);
+
+  const startedAt = now();
+  await page.click('#make');
+  await page.waitForSelector('#download[data-ready="true"]', { timeout: EXPORT_WAIT_LIMIT_MS + 4000 });
+  const nodeWaitMs = Math.round(now() - startedAt);
+  const snapshot = await sheetSnapshot(page);
+  const pageWaitMs = Math.round(snapshot?.lastWaitMs ?? -1);
+  check(
+    '送样R1 按下制作后 ≤8s 可下载（冷开·一张）',
+    nodeWaitMs <= EXPORT_WAIT_LIMIT_MS && pageWaitMs > 0 && pageWaitMs <= EXPORT_WAIT_LIMIT_MS,
+    { nodeWaitMs, pageWaitMs },
+  );
+
+  const download = await readDownloadBytes(page);
+  check('送样R1 下载入口有文件', Boolean(download && download.buffer.length > 0), {
+    name: download?.name,
+    bytes: download?.buffer.length,
+  });
+  writeFileSync(join(REPORT_DIR, 'export-r1-A-front.png'), download.buffer);
+
+  const decoded = decodePNG(download.buffer);
+  check('送样R1 尺寸 3600×2400', decoded.width === SHEET_W && decoded.height === SHEET_H, { width: decoded.width, height: decoded.height });
+  check('送样R1 物理分辨率 12000 像素/米（pHYs unit=1）', decoded.phys?.x === PIXELS_PER_METER && decoded.phys?.y === PIXELS_PER_METER && decoded.phys?.unit === 1, decoded.phys);
+  check('送样R1 8-bit truecolour RGB', decoded.bitDepth === 8 && decoded.colorType === 2, { bitDepth: decoded.bitDepth, colorType: decoded.colorType });
+
+  const compared = compareSheet(decoded, 'A', '正');
+  check('送样R1 全图逐像素与附样规则一致', compared.mismatches === 0, { mismatches: compared.mismatches, first: compared.firstMismatch });
+  check('送样R1 左右两端识别标记完整且朝向正确', compared.marks.ok, compared.marks);
+
+  // 反向采样若干位于图幅内部、属于主纹样的点，确认不是纯色占位。
+  const samplePoints = [[1800, 1200], [900, 600], [2700, 1800], [1800, 300]];
+  const sampled = samplePoints.map(([x, y]) => {
+    const o = (y * SHEET_W + x) * 3;
+    return [x, y, decoded.rgb[o], decoded.rgb[o + 1], decoded.rgb[o + 2]];
+  });
+  const uniqueColors = new Set(sampled.map((s) => s.slice(2).join(',')));
+  check('送样R1 主纹样为逐格放大（非纯色）', uniqueColors.size >= 2, sampled);
+
+  const workspacePeak = snapshot?.workspacePeakBytes ?? 0;
+  check('送样R1 未编码像素+扫描行工作区峰值 ≤3 MiB', workspacePeak > 0 && workspacePeak <= WORKSPACE_LIMIT_BYTES, {
+    peakBytes: workspacePeak,
+    peakKiB: Number((workspacePeak / KIB).toFixed(2)),
+    limitBytes: WORKSPACE_LIMIT_BYTES,
+  });
+
+  await page.screenshot({ path: join(REPORT_DIR, 'export-r1.png') });
+  await context.close();
+  await browser.close();
+  return { nodeWaitMs, pageWaitMs, snapshot, downloadBytes: download.buffer.length, compared, workspacePeak };
+}
+
+/**
+ * 送样图验收第 2 轮：发送样台后按下“制作”，生成进行中立即换成 B 批 / 反面并重做。
+ * 核对：换样期间无上一张的下载入口、被放弃像素量、重做成品等待 ≤8s、下载内容为 B 批反面。
+ */
+async function runExportRound2(serverUrl, exe) {
+  console.log('\n=== 送样轮 2：制作中换样 · 取消旧入口 · 重做 B 批反面 ===');
+  const browser = await chromium.launch({
+    executablePath: exe,
+    headless: true,
+    timeout: 30000,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  const context = await browser.newContext({ viewport: { width: 800, height: 680 }, deviceScaleFactor: 1, acceptDownloads: true });
+  const page = await context.newPage();
+  page.on('pageerror', (error) => pageErrors.push(`export2 pageerror: ${error.message}`));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') pageErrors.push(`export2 console.error: ${msg.text()}`);
+  });
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Network.enable');
+  await cdp.send('Network.clearBrowserCache').catch(() => {});
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU_RATE });
+  await cdp.send('Network.emulateNetworkConditions', {
+    offline: false,
+    latency: LATENCY_MS,
+    downloadThroughput: DOWNLOAD_BPS,
+    uploadThroughput: 1024 * 1024,
+  });
+
+  await page.goto(new URL('export/?batch=A&face=front', serverUrl).href, { waitUntil: 'domcontentloaded', timeout: 30000 });
+
+  // 在页面内：按下制作，等生成确实开始（出现进度）后再换样并立即重做，
+  // 确保“上一张还没做完就改选”这一路径被覆盖。
+  const switchInfo = await page.evaluate(async () => {
+    const batch = document.getElementById('batch');
+    const face = document.getElementById('face');
+    document.getElementById('make').click();
+    // 等到确有像素产出（状态 generating 且已有被放弃/进度），证明制作已开始。
+    const startedProducing = await new Promise((resolve) => {
+      const deadline = performance.now() + 5000;
+      const tick = () => {
+        const snap = window.__SHEET_EXPORT__.snapshot();
+        if (snap.status === 'generating' && document.getElementById('download') === null) resolve(true);
+        else if (performance.now() > deadline) resolve(false);
+        else setTimeout(tick, 10);
+      };
+      tick();
+    });
+    // 给生成器一点时间产出几块像素（每块 8 行，约 28,800 像素），再换样。
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    batch.value = 'B';
+    batch.dispatchEvent(new Event('change', { bubbles: true }));
+    face.value = 'back';
+    face.dispatchEvent(new Event('change', { bubbles: true }));
+    const downloadAfterSwitch = Boolean(document.getElementById('download'));
+    const placeholder = document.getElementById('download-placeholder')?.textContent ?? '';
+    const snap = window.__SHEET_EXPORT__.snapshot();
+    return {
+      startedProducing,
+      downloadAfterSwitch,
+      placeholder,
+      statusAfterSwitch: snap.status,
+      abandonedPixels: snap.abandonedPixels,
+      abandonedEvents: snap.abandonedEvents,
+      runs: snap.runs,
+    };
+  });
+
+  check('送样R2 生成进行中即改选（确有上一张在制作）', switchInfo.startedProducing === true, { startedProducing: switchInfo.startedProducing });
+  check('送样R2 换样后不再出现上一张的下载入口', switchInfo.downloadAfterSwitch === false, {
+    downloadAfterSwitch: switchInfo.downloadAfterSwitch,
+    placeholder: switchInfo.placeholder,
+  });
+  check('送样R2 记录换样期间被放弃的像素', switchInfo.abandonedPixels > 0 && switchInfo.abandonedPixels < SHEET_PIXELS, {
+    abandonedPixels: switchInfo.abandonedPixels,
+    events: switchInfo.abandonedEvents,
+  });
+
+  // 重做 B 批 · 反面。
+  const redoStarted = now();
+  await page.click('#make');
+  await page.waitForSelector('#download[data-ready="true"]', { timeout: EXPORT_WAIT_LIMIT_MS + 4000 });
+  const redoNodeMs = Math.round(now() - redoStarted);
+  const snapshot = await sheetSnapshot(page);
+  const redoPageMs = Math.round(snapshot?.lastWaitMs ?? -1);
+  check('送样R2 换样重做 ≤8s 可下载', redoNodeMs <= EXPORT_WAIT_LIMIT_MS && redoPageMs > 0 && redoPageMs <= EXPORT_WAIT_LIMIT_MS, {
+    redoNodeMs,
+    redoPageMs,
+  });
+  check('送样R2 当前成品确为 B 批·反面', snapshot?.asset?.batch === 'B' && snapshot?.asset?.face === 'back', snapshot?.asset);
+
+  const download = await readDownloadBytes(page);
+  check('送样R2 重做后有可下载文件', Boolean(download && download.buffer.length > 0), { name: download?.name, bytes: download?.buffer.length });
+  writeFileSync(join(REPORT_DIR, 'export-r2-B-back.png'), download.buffer);
+  const decoded = decodePNG(download.buffer);
+  check('送样R2 重做尺寸 3600×2400 且 pHYs 12000', decoded.width === SHEET_W && decoded.height === SHEET_H && decoded.phys?.x === PIXELS_PER_METER && decoded.phys?.unit === 1, { width: decoded.width, height: decoded.height, phys: decoded.phys });
+
+  const compared = compareSheet(decoded, 'B', '反');
+  check('送样R2 重做全图逐像素为 B 批反面', compared.mismatches === 0, { mismatches: compared.mismatches, first: compared.firstMismatch });
+  check('送样R2 左右两端识别标记对应 B 批·反面', compared.marks.ok, compared.marks);
+
+  // 取消后也不应残留下载入口（换样已测一遍，这里再确认一次“取消”路径）。
+  await page.click('#stop');
+  const afterCancel = await page.evaluate(() => ({
+    download: Boolean(document.getElementById('download')),
+    href: document.getElementById('download')?.getAttribute('href') ?? null,
+    placeholder: document.getElementById('download-placeholder')?.textContent ?? '',
+  }));
+  check('送样R2 取消后不残留上一张下载入口', afterCancel.download === false && !afterCancel.href, afterCancel);
+
+  const workspacePeak = snapshot?.workspacePeakBytes ?? 0;
+  check('送样R2 未编码像素+扫描行工作区峰值 ≤3 MiB', workspacePeak > 0 && workspacePeak <= WORKSPACE_LIMIT_BYTES, {
+    peakBytes: workspacePeak,
+    peakKiB: Number((workspacePeak / KIB).toFixed(2)),
+    limitBytes: WORKSPACE_LIMIT_BYTES,
+  });
+
+  await page.screenshot({ path: join(REPORT_DIR, 'export-r2.png') });
+  await context.close();
+  await browser.close();
+  return { switchInfo, redoNodeMs, redoPageMs, snapshot, downloadBytes: download.buffer.length, compared, workspacePeak, afterCancel };
+}
+
 // ---------- 报告 ----------
 
-function writeReports(round1, round2, exe) {
+function writeReports(round1, round2, export1, export2, exe) {
   const allPass = checks.every((c) => c.pass);
   const metrics2 = round2.metrics;
   const maxFlipElapsedMs = Math.max(...round2.flipResults.map((f) => f.elapsedMs));
@@ -606,6 +1012,38 @@ function writeReports(round1, round2, exe) {
       },
       network: round2.network,
     },
+    export: {
+      limits: { waitLimitMs: EXPORT_WAIT_LIMIT_MS, workspaceLimitBytes: WORKSPACE_LIMIT_BYTES },
+      round1: {
+        nodeWaitMs: export1.nodeWaitMs,
+        pageWaitMs: export1.pageWaitMs,
+        downloadBytes: export1.downloadBytes,
+        dimensions: export1.compared.dimensions,
+        bitDepth: export1.compared.bitDepth,
+        colorType: export1.compared.colorType,
+        phys: export1.compared.phys,
+        pixelMismatches: export1.compared.mismatches,
+        marks: export1.compared.marks,
+        workspacePeakBytes: export1.workspacePeak,
+        workspacePeakKiB: Number((export1.workspacePeak / KIB).toFixed(2)),
+        snapshot: export1.snapshot,
+      },
+      round2: {
+        switchDuringGeneration: export2.switchInfo,
+        redoNodeWaitMs: export2.redoNodeMs,
+        redoPageWaitMs: export2.redoPageMs,
+        downloadBytes: export2.downloadBytes,
+        dimensions: export2.compared.dimensions,
+        phys: export2.compared.phys,
+        pixelMismatches: export2.compared.mismatches,
+        marks: export2.compared.marks,
+        abandonedPixels: export2.switchInfo.abandonedPixels,
+        workspacePeakBytes: export2.workspacePeak,
+        workspacePeakKiB: Number((export2.workspacePeak / KIB).toFixed(2)),
+        afterCancel: export2.afterCancel,
+        snapshot: export2.snapshot,
+      },
+    },
     checks,
     allPass,
   };
@@ -662,6 +1100,21 @@ function writeReports(round1, round2, exe) {
   md.push(`- 冷缓存竞态：切 B-1 后 ${race.clickAtMs} ms 即在画布中心点击（请求在途），即时光标=\`${race.cursorImmediately.text}\`，B 就绪后光标=\`${race.cursorAfter.text}\`，签认数=${race.marksCount}，被身份闸/遮罩拦截计数=${race.blockedClicks}；B 切换用时 ${race.switchMs} ms。`);
   md.push(`- 页面错误：${pageErrors.length === 0 ? '无' : `${pageErrors.length} 条（见 acceptance.json.pageErrors）`}。`);
   md.push('');
+  md.push('## 送样 PNG 出图');
+  md.push('');
+  md.push('条件：同一 800×680 Chromium、4× CPU 降速、4 MiB/s 下载、100 ms 往返；每轮全新 BrowserContext 并清缓存。');
+  md.push('');
+  md.push('| 轮次 | 场景 | 等待（Node 墙钟 / 页面时钟） | 下载字节 | 逐像素不一致 | 左右标记 | 工作区峰值 |');
+  md.push('| --- | --- | --- | --- | --- | --- | --- |');
+  md.push(`| 送样R1 | 冷开直接制作 A 批·正面 | ${export1.nodeWaitMs} ms / ${export1.pageWaitMs} ms | ${export1.downloadBytes} | ${export1.compared.mismatches} | ${export1.compared.marks.ok ? 'OK' : 'FAIL'} | ${(export1.workspacePeak / KIB).toFixed(2)} KiB |`);
+  md.push(`| 送样R2 | 制作中换样 B 批·反面后重做 | ${export2.redoNodeMs} ms / ${export2.redoPageMs} ms | ${export2.downloadBytes} | ${export2.compared.mismatches} | ${export2.compared.marks.ok ? 'OK' : 'FAIL'} | ${(export2.workspacePeak / KIB).toFixed(2)} KiB |`);
+  md.push('');
+  md.push(`- 成品等待上限 8000 ms：送样R1 **${export1.pageWaitMs} ms**，送样R2 **${export2.redoPageMs} ms**（页面时钟，自按下制作至可下载）。`);
+  md.push(`- 成品格式：${export1.compared.dimensions.width}×${export1.compared.dimensions.height}、${export1.compared.bitDepth}-bit、colorType ${export1.compared.colorType}；pHYs ${export1.compared.phys.x}×${export1.compared.phys.y} 像素/米（unit=${export1.compared.phys.unit}）。`);
+  md.push(`- 识别标记：R1 左=批次(${export1.compared.marks.expectedLeft.join(',')}) 右=布面(${export1.compared.marks.expectedRight.join(',')})；R2 左=批次(${export2.compared.marks.expectedLeft.join(',')}) 右=布面(${export2.compared.marks.expectedRight.join(',')})。`);
+  md.push(`- 换样期间被放弃的像素：**${export2.switchInfo.abandonedPixels.toLocaleString()}**（已产出且未完成的旧图随即丢弃；换样后无上一张下载入口）。`);
+  md.push(`- 未编码像素 + 扫描行工作区峰值：R1 **${(export1.workspacePeak / KIB).toFixed(2)} KiB**，R2 **${(export2.workspacePeak / KIB).toFixed(2)} KiB**（上限 ${(WORKSPACE_LIMIT_BYTES / KIB)} KiB）。`);
+  md.push('');
   md.push('## 全部检查结果');
   md.push('');
   md.push('| 结果 | 检查 | 明细 |');
@@ -691,8 +1144,10 @@ let exitCode = 0;
 try {
   const round1 = await runRound1(server.url, exe);
   const round2 = await runRound2(server.url, exe);
+  const export1 = await runExportRound1(server.url, exe);
+  const export2 = await runExportRound2(server.url, exe);
   check('全程无未捕获页面错误或 console.error', pageErrors.length === 0, pageErrors.slice(0, 10));
-  const report = writeReports(round1, round2, exe);
+  const report = writeReports(round1, round2, export1, export2, exe);
   console.log(`\n报告已写入：reports/acceptance.json / reports/acceptance.md`);
   console.log(`总体：${report.allPass ? 'ALL CHECKS PASSED' : 'HAS FAILURES'}（${report.checks.filter((c) => c.pass).length}/${report.checks.length}）`);
   if (!report.allPass) exitCode = 1;
